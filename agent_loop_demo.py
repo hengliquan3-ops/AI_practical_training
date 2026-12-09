@@ -1,11 +1,14 @@
 import ast
 import json
 import operator
+from pathlib import Path
 
+
+RESULT_PATH = Path(__file__).with_name("calc_result.txt")
 
 PLAN = {
     "plan_version": "v1",
-    "objective": "计算 35*18",
+    "objective": "计算 35*18 并写入文件",
     "steps": [
         {
             "step_id": "s1",
@@ -14,7 +17,15 @@ PLAN = {
             "depends_on": [],
             "retry_policy": {"max_retry": 1, "timeout_s": 3},
             "status": "pending",
-        }
+        },
+        {
+            "step_id": "s2",
+            "tool_id": "file.write",
+            "args": {"path": str(RESULT_PATH), "content": ""},
+            "depends_on": ["s1"],
+            "retry_policy": {"max_retry": 1, "timeout_s": 3},
+            "status": "pending",
+        },
     ],
     "replan_reason": "",
 }
@@ -29,7 +40,6 @@ _BINOPS = {
     ast.Mod: operator.mod,
     ast.Pow: operator.pow,
 }
-
 
 _tool_call_count = 0
 
@@ -48,7 +58,7 @@ def _evaluate(node):
 
 
 def calc_eval(step):
-    """模拟工具：首次调用超时，第二次调用计算并返回结果。"""
+    """模拟计算工具：第一次调用超时，第二次调用成功。"""
     global _tool_call_count
     _tool_call_count += 1
 
@@ -77,34 +87,99 @@ def calc_eval(step):
     }
 
 
+def file_write(step):
+    """模拟 file.write，按 path 和 content 参数写入文件。"""
+    path = Path(step["args"]["path"])
+    content = step["args"]["content"]
+    try:
+        path.write_text(content, encoding="utf-8")
+        return {
+            "step_id": step["step_id"],
+            "tool_id": step["tool_id"],
+            "ok": True,
+            "result": {"path": str(path), "bytes_written": len(content.encode("utf-8"))},
+            "error_type": None,
+            "error_msg": None,
+            "elapsed_ms": 1,
+            "retryable": False,
+        }
+    except OSError as exc:
+        return {
+            "step_id": step["step_id"],
+            "tool_id": step["tool_id"],
+            "ok": False,
+            "result": None,
+            "error_type": "io_error",
+            "error_msg": str(exc),
+            "elapsed_ms": 1,
+            "retryable": False,
+        }
+
+
+def call_tool(step):
+    if step["tool_id"] == "calc.eval":
+        return calc_eval(step)
+    if step["tool_id"] == "file.write":
+        return file_write(step)
+    raise ValueError(f"Unsupported tool: {step['tool_id']}")
+
+
 def run_agent_loop(plan):
+    completed_results = {}
+
     for step in plan["steps"]:
         if step["status"] != "pending":
             continue
-        if step["tool_id"] != "calc.eval":
-            raise ValueError(f"Unsupported tool: {step['tool_id']}")
 
+        unmet_dependencies = [
+            dependency
+            for dependency in step["depends_on"]
+            if not any(
+                prior["step_id"] == dependency and prior["status"] == "done"
+                for prior in plan["steps"]
+            )
+        ]
+        if unmet_dependencies:
+            step["status"] = "skipped"
+            print(f"步骤 {step['step_id']} 状态：{step['status']}（依赖未完成：{unmet_dependencies}）")
+            continue
+
+        if step["tool_id"] == "file.write":
+            source_step_id = step["depends_on"][0]
+            step["args"]["content"] = str(completed_results[source_step_id]["value"])
+
+        print(f"步骤 {step['step_id']} 开始：{step['tool_id']}")
         max_retry = step["retry_policy"]["max_retry"]
+
         for attempt in range(max_retry + 1):
-            tool_response = calc_eval(step)
+            tool_response = call_tool(step)
             print("工具返回：")
             print(json.dumps(tool_response, ensure_ascii=False, indent=2))
 
             if tool_response["ok"] is True:
                 step["status"] = "done"
-                final_answer = tool_response["result"]["value"]
-                print(f"步骤 {step['step_id']} 状态：{step['status']}")
-                print(f"最终答案：{final_answer}")
-                return final_answer
+                completed_results[step["step_id"]] = tool_response["result"]
+                print(f"步骤 {step['step_id']} 最终状态：{step['status']}")
+                break
 
             if not tool_response["retryable"] or attempt >= max_retry:
                 step["status"] = "failed"
-                print(f"步骤 {step['step_id']} 状态：{step['status']}")
-                return None
+                print(f"步骤 {step['step_id']} 最终状态：{step['status']}")
+                break
 
             print(f"步骤 {step['step_id']} 第一次失败，准备重试。")
 
-    return None
+        if step["status"] != "done":
+            for dependent in plan["steps"]:
+                if dependent["status"] == "pending" and step["step_id"] in dependent["depends_on"]:
+                    dependent["status"] = "skipped"
+                    print(f"步骤 {dependent['step_id']} 最终状态：{dependent['status']}")
+            break
+
+    final_answer = completed_results.get("s1", {}).get("value")
+    if final_answer is not None:
+        print(f"最终答案：{final_answer}")
+    return final_answer
 
 
 if __name__ == "__main__":
