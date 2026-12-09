@@ -31,6 +31,9 @@ _BINOPS = {
 }
 
 
+_tool_call_count = 0
+
+
 def _evaluate(node):
     if isinstance(node, ast.Expression):
         return _evaluate(node.body)
@@ -45,6 +48,22 @@ def _evaluate(node):
 
 
 def calc_eval(step):
+    """模拟工具：首次调用超时，第二次调用计算并返回结果。"""
+    global _tool_call_count
+    _tool_call_count += 1
+
+    if _tool_call_count == 1:
+        return {
+            "step_id": step["step_id"],
+            "tool_id": step["tool_id"],
+            "ok": False,
+            "result": None,
+            "error_type": "timeout",
+            "error_msg": "Tool execution timed out",
+            "elapsed_ms": 3000,
+            "retryable": True,
+        }
+
     value = _evaluate(ast.parse(step["args"]["expr"], mode="eval"))
     return {
         "step_id": step["step_id"],
@@ -65,20 +84,27 @@ def run_agent_loop(plan):
         if step["tool_id"] != "calc.eval":
             raise ValueError(f"Unsupported tool: {step['tool_id']}")
 
-        tool_response = calc_eval(step)
-        print("工具返回：")
-        print(json.dumps(tool_response, ensure_ascii=False, indent=2))
+        max_retry = step["retry_policy"]["max_retry"]
+        for attempt in range(max_retry + 1):
+            tool_response = calc_eval(step)
+            print("工具返回：")
+            print(json.dumps(tool_response, ensure_ascii=False, indent=2))
 
-        if tool_response["ok"] is True:
-            step["status"] = "done"
-            final_answer = tool_response["result"]["value"]
-            print(f"步骤 {step['step_id']} 状态：{step['status']}")
-            print(f"最终答案：{final_answer}")
-            return final_answer
+            if tool_response["ok"] is True:
+                step["status"] = "done"
+                final_answer = tool_response["result"]["value"]
+                print(f"步骤 {step['step_id']} 状态：{step['status']}")
+                print(f"最终答案：{final_answer}")
+                return final_answer
 
-        step["status"] = "failed"
-        print(f"步骤 {step['step_id']} 状态：{step['status']}")
-        return None
+            if not tool_response["retryable"] or attempt >= max_retry:
+                step["status"] = "failed"
+                print(f"步骤 {step['step_id']} 状态：{step['status']}")
+                return None
+
+            print(f"步骤 {step['step_id']} 第一次失败，准备重试。")
+
+    return None
 
 
 if __name__ == "__main__":
