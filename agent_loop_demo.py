@@ -1,4 +1,6 @@
+import argparse
 import ast
+import copy
 import json
 import operator
 from pathlib import Path
@@ -41,9 +43,6 @@ _BINOPS = {
     ast.Pow: operator.pow,
 }
 
-_tool_call_count = 0
-
-
 def _evaluate(node):
     if isinstance(node, ast.Expression):
         return _evaluate(node.body)
@@ -57,12 +56,9 @@ def _evaluate(node):
     raise ValueError("Unsupported expression")
 
 
-def calc_eval(step):
-    """模拟计算工具：第一次调用超时，第二次调用成功。"""
-    global _tool_call_count
-    _tool_call_count += 1
-
-    if _tool_call_count == 1:
+def calc_eval(step, scenario, attempt):
+    """模拟计算工具：按场景返回超时或计算结果。"""
+    if scenario == "failure" or attempt == 0:
         return {
             "step_id": step["step_id"],
             "tool_id": step["tool_id"],
@@ -116,15 +112,15 @@ def file_write(step):
         }
 
 
-def call_tool(step):
+def call_tool(step, scenario, attempt):
     if step["tool_id"] == "calc.eval":
-        return calc_eval(step)
+        return calc_eval(step, scenario, attempt)
     if step["tool_id"] == "file.write":
         return file_write(step)
     raise ValueError(f"Unsupported tool: {step['tool_id']}")
 
 
-def run_agent_loop(plan):
+def run_agent_loop(plan, scenario):
     completed_results = {}
 
     for step in plan["steps"]:
@@ -152,7 +148,7 @@ def run_agent_loop(plan):
         max_retry = step["retry_policy"]["max_retry"]
 
         for attempt in range(max_retry + 1):
-            tool_response = call_tool(step)
+            tool_response = call_tool(step, scenario, attempt)
             print("工具返回：")
             print(json.dumps(tool_response, ensure_ascii=False, indent=2))
 
@@ -176,6 +172,10 @@ def run_agent_loop(plan):
                     print(f"步骤 {dependent['step_id']} 最终状态：{dependent['status']}")
             break
 
+    print("最终步骤状态：")
+    for step in plan["steps"]:
+        print(f"{step['step_id']}={step['status']}")
+
     final_answer = completed_results.get("s1", {}).get("value")
     if final_answer is not None:
         print(f"最终答案：{final_answer}")
@@ -183,4 +183,12 @@ def run_agent_loop(plan):
 
 
 if __name__ == "__main__":
-    run_agent_loop(PLAN)
+    parser = argparse.ArgumentParser(description="最小 Agent 主循环演示")
+    parser.add_argument(
+        "--scenario",
+        choices=("success", "failure"),
+        default="success",
+        help="演示场景（默认：success）",
+    )
+    args = parser.parse_args()
+    run_agent_loop(copy.deepcopy(PLAN), args.scenario)
