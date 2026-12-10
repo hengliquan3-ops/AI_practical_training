@@ -59,7 +59,19 @@ def _evaluate(node):
 
 
 def calc_eval(step, scenario, attempt):
-    """模拟计算工具：按场景返回超时或计算结果。"""
+    """模拟计算工具：按场景返回 bad_args、超时或计算结果。"""
+    if scenario == "bad_args":
+        return {
+            "step_id": step["step_id"],
+            "tool_id": step["tool_id"],
+            "ok": False,
+            "result": None,
+            "error_type": "bad_args",
+            "error_msg": "Invalid arguments",
+            "elapsed_ms": 12,
+            "retryable": False,
+        }
+
     if scenario == "failure" or attempt == 0:
         return {
             "step_id": step["step_id"],
@@ -258,7 +270,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="最小 Agent 主循环演示")
     parser.add_argument(
         "--scenario",
-        choices=("success", "failure"),
+        choices=("success", "failure", "bad_args"),
         default="success",
         help="演示场景（默认：success）",
     )
