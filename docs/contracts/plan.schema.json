@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "plan.schema.json",
+  "title": "计划 JSON：Planner 产出，Executor / 主循环消费",
+  "description": "契约 v1.0（草案，待 Day2 评审冻结）。字段名与语义不得修改；如需增列必须走 docs/contracts/README.md 的变更流程。Producer: C 的 planner.generate()/replan()；Consumer: A 的主循环、D 的 executor。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["plan_version", "objective", "steps", "status"],
+  "properties": {
+    "plan_version": {
+      "type": "string",
+      "pattern": "^v[0-9]+$",
+      "description": "初始 v1，每次重规划 +1"
+    },
+    "objective": {
+      "type": "string",
+      "minLength": 1,
+      "description": "用户原始目标，原文照抄，不许改写"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "running", "done", "failed", "skipped"],
+      "description": "整份计划的状态，初始 pending"
+    },
+    "replan_reason": {
+      "type": "string",
+      "description": "触发重规划的原因；首版为 \"\"。字段可省略，省略等价于 \"\""
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "description": "有序子任务列表；执行顺序由 depends_on 拓扑排序决定，数组顺序仅为可读顺序",
+      "items": { "$ref": "#/$defs/step" }
+    }
+  },
+  "$defs": {
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step_id", "tool_id", "args", "depends_on", "retry_policy"],
+      "properties": {
+        "step_id": {
+          "type": "string",
+          "pattern": "^s[0-9]+$",
+          "description": "s1、s2… 稳定标识，重规划后不变"
+        },
+        "tool_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+          "description": "必须存在于 D 的 Tool Registry 白名单（如 weather.query / calc.eval / file.write），禁止自造"
+        },
+        "args": {
+          "type": "object",
+          "description": "参数键必须与工具契约一致；缺值写 null，不许省略键。字符串值可包含绑定占位符 {{step_id.result.path}}，见契约文档 §3"
+        },
+        "depends_on": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^s[0-9]+$" },
+          "description": "依赖的 step_id；无依赖为空数组。只能引用本计划中存在的步骤，且不得成环"
+        },
+        "retry_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_retry", "timeout_s"],
+          "properties": {
+            "max_retry": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "timeout_s": { "type": "number", "exclusiveMinimum": 0, "maximum": 60 }
+          },
+          "description": "单步最大重试次数与超时秒数。注意：全局重试总数仍受主循环 ≤5 次上限约束"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "running", "done", "failed", "skipped"],
+          "default": "pending",
+          "description": "【扩展字段，待评审确认】步骤级状态；手册 4.1 未列，但执行器与日志需要。评审通过后写入变更记录"
+        }
+      }
+    }
+  }
+}
