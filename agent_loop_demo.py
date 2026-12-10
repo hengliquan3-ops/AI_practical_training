@@ -3,10 +3,12 @@ import ast
 import copy
 import json
 import operator
+from datetime import datetime
 from pathlib import Path
 
 
 RESULT_PATH = Path(__file__).with_name("calc_result.txt")
+LOG_PATH = Path(__file__).with_name("agent_run.jsonl")
 
 PLAN = {
     "plan_version": "v1",
@@ -120,8 +122,35 @@ def call_tool(step, scenario, attempt):
     raise ValueError(f"Unsupported tool: {step['tool_id']}")
 
 
+def write_log_event(plan_version, event, step_id=None, input_data=None, output=None,
+                    decision=None, cost=None, reset=False):
+    """按项目执行日志契约追加一条 JSONL 事件。"""
+    entry = {
+        "ts": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        "event": event,
+        "plan_version": plan_version,
+        "step_id": step_id,
+        "input": input_data,
+        "output": output,
+        "decision": decision,
+        "cost": cost,
+    }
+    mode = "w" if reset else "a"
+    with LOG_PATH.open(mode, encoding="utf-8") as log_file:
+        log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 def run_agent_loop(plan, scenario):
     completed_results = {}
+    skipped_reasons = {}
+    plan_version = plan["plan_version"]
+
+    write_log_event(
+        plan_version,
+        "plan",
+        input_data=plan,
+        reset=True,
+    )
 
     for step in plan["steps"]:
         if step["status"] != "pending":
@@ -137,7 +166,9 @@ def run_agent_loop(plan, scenario):
         ]
         if unmet_dependencies:
             step["status"] = "skipped"
-            print(f"步骤 {step['step_id']} 状态：{step['status']}（依赖未完成：{unmet_dependencies}）")
+            reason = f"未满足依赖：{unmet_dependencies}"
+            skipped_reasons[step["step_id"]] = reason
+            print(f"步骤 {step['step_id']} 状态：{step['status']}（{reason}）")
             continue
 
         if step["tool_id"] == "file.write":
@@ -148,9 +179,36 @@ def run_agent_loop(plan, scenario):
         max_retry = step["retry_policy"]["max_retry"]
 
         for attempt in range(max_retry + 1):
+            call_input = {"tool_id": step["tool_id"], "args": step["args"]}
+            write_log_event(
+                plan_version,
+                "call",
+                step_id=step["step_id"],
+                input_data=call_input,
+            )
+
             tool_response = call_tool(step, scenario, attempt)
             print("工具返回：")
             print(json.dumps(tool_response, ensure_ascii=False, indent=2))
+
+            if tool_response["ok"] is True:
+                result_decision = None
+            elif tool_response["retryable"] and attempt < max_retry:
+                result_decision = "retry"
+            elif tool_response["retryable"]:
+                result_decision = "retry_limit_reached"
+            else:
+                result_decision = "do_not_retry"
+
+            write_log_event(
+                plan_version,
+                "result",
+                step_id=step["step_id"],
+                input_data=call_input,
+                output=tool_response,
+                decision=result_decision,
+                cost={"elapsed_ms": tool_response["elapsed_ms"]},
+            )
 
             if tool_response["ok"] is True:
                 step["status"] = "done"
@@ -169,16 +227,30 @@ def run_agent_loop(plan, scenario):
             for dependent in plan["steps"]:
                 if dependent["status"] == "pending" and step["step_id"] in dependent["depends_on"]:
                     dependent["status"] = "skipped"
+                    reason = f"依赖步骤 {step['step_id']} 状态为 {step['status']}"
+                    skipped_reasons[dependent["step_id"]] = reason
                     print(f"步骤 {dependent['step_id']} 最终状态：{dependent['status']}")
             break
 
     print("最终步骤状态：")
+    step_statuses = {}
     for step in plan["steps"]:
+        step_statuses[step["step_id"]] = step["status"]
         print(f"{step['step_id']}={step['status']}")
 
     final_answer = completed_results.get("s1", {}).get("value")
     if final_answer is not None:
         print(f"最终答案：{final_answer}")
+
+    write_log_event(
+        plan_version,
+        "final",
+        output={
+            "answer": final_answer,
+            "step_statuses": step_statuses,
+            "skipped_reasons": skipped_reasons,
+        },
+    )
     return final_answer
 
 
