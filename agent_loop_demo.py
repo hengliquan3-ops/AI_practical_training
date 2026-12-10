@@ -9,6 +9,7 @@ from pathlib import Path
 
 RESULT_PATH = Path(__file__).with_name("calc_result.txt")
 LOG_PATH = Path(__file__).with_name("agent_run.jsonl")
+TOOL_ALLOWLIST = frozenset({"calc.eval", "file.write"})
 
 PLAN = {
     "plan_version": "v1",
@@ -192,6 +193,22 @@ def run_agent_loop(plan, scenario):
 
         for attempt in range(max_retry + 1):
             call_input = {"tool_id": step["tool_id"], "args": step["args"]}
+            if step["tool_id"] not in TOOL_ALLOWLIST:
+                rejection_reason = (
+                    f"拒绝执行：tool_id {step['tool_id']} 不在工具白名单中"
+                )
+                write_log_event(
+                    plan_version,
+                    "call",
+                    step_id=step["step_id"],
+                    input_data=call_input,
+                    decision=rejection_reason,
+                )
+                print(rejection_reason)
+                step["status"] = "failed"
+                print(f"步骤 {step['step_id']} 最终状态：{step['status']}")
+                break
+
             write_log_event(
                 plan_version,
                 "call",
@@ -270,9 +287,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="最小 Agent 主循环演示")
     parser.add_argument(
         "--scenario",
-        choices=("success", "failure", "bad_args"),
+        choices=("success", "failure", "bad_args", "not_found"),
         default="success",
         help="演示场景（默认：success）",
     )
     args = parser.parse_args()
-    run_agent_loop(copy.deepcopy(PLAN), args.scenario)
+    plan = copy.deepcopy(PLAN)
+    if args.scenario == "not_found":
+        plan["steps"][0]["tool_id"] = "calc.unknown"
+    run_agent_loop(plan, args.scenario)
