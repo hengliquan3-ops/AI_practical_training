@@ -2,6 +2,7 @@ import argparse
 import ast
 import copy
 import json
+import math
 import operator
 from datetime import datetime
 from pathlib import Path
@@ -135,6 +136,95 @@ def call_tool(step, scenario, attempt):
     raise ValueError(f"Unsupported tool: {step['tool_id']}")
 
 
+def validate_plan(plan):
+    """返回 (错误原因, 问题步骤索引)；索引为 None 表示计划级错误。"""
+    if not isinstance(plan, dict):
+        return "计划必须是对象", None
+    for key, expected in (("plan_version", str), ("objective", str), ("steps", list)):
+        if key not in plan or not isinstance(plan[key], expected):
+            return f"计划字段 {key} 缺失或类型错误", None
+    if "replan_reason" in plan and not isinstance(plan["replan_reason"], str):
+        return "replan_reason 必须是字符串", None
+
+    steps = plan["steps"]
+    ids = []
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            return f"steps[{index}] 必须是对象", None
+        if not isinstance(step.get("step_id"), str):
+            return f"steps[{index}].step_id 缺失或不是字符串", None
+        ids.append(step["step_id"])
+    duplicates = sorted({step_id for step_id in ids if ids.count(step_id) > 1})
+    if duplicates:
+        return f"step_id 重复：{duplicates}；拒绝整份计划", None
+
+    for index, step in enumerate(steps):
+        prefix = f"步骤 {step['step_id']}"
+        for key, expected in (("tool_id", str), ("args", dict),
+                              ("depends_on", list), ("retry_policy", dict), ("status", str)):
+            if key not in step or not isinstance(step[key], expected):
+                return f"{prefix} 的 {key} 缺失或类型错误", index
+        if step["status"] not in ("pending", "running", "done", "failed", "skipped"):
+            return f"{prefix} 的 status 非法：{step['status']}", index
+        policy = step["retry_policy"]
+        retries = policy.get("max_retry")
+        timeout = policy.get("timeout_s")
+        if type(retries) is not int or retries < 0:
+            return f"{prefix} 的 max_retry 必须是非负整数且不能是布尔值", index
+        if (type(timeout) not in (int, float) or timeout <= 0
+                or (isinstance(timeout, float) and not math.isfinite(timeout))):
+            return f"{prefix} 的 timeout_s 必须是有限正数且不能是布尔值", index
+        if step["tool_id"] not in TOOL_ALLOWLIST:
+            return f"{prefix} 的 tool_id {step['tool_id']} 不在工具白名单中", index
+        keys = ("expr",) if step["tool_id"] == "calc.eval" else ("path", "content")
+        for key in keys:
+            if not isinstance(step["args"].get(key), str):
+                return f"{prefix} 的 args.{key} 缺失或不是字符串", index
+        for dependency in step["depends_on"]:
+            if not isinstance(dependency, str) or dependency not in ids:
+                return f"{prefix} 引用了未知依赖：{dependency}", index
+
+    # 拓扑剥离：仍有未处理节点即表示存在环，不受 Python 递归深度限制。
+    remaining = {step["step_id"]: set(step["depends_on"]) for step in steps}
+    while remaining:
+        ready = {key for key, deps in remaining.items() if not deps}
+        if not ready:
+            return f"依赖关系存在环，涉及步骤：{sorted(remaining)}", None
+        remaining = {key: deps - ready for key, deps in remaining.items() if key not in ready}
+    return None, None
+
+
+def skip_dependents(steps, failed_id, reasons):
+    affected = {failed_id}
+    while True:
+        new_ids = {
+            step["step_id"] for step in steps
+            if isinstance(step, dict) and isinstance(step.get("step_id"), str)
+            and isinstance(step.get("depends_on"), list)
+            and any(isinstance(dep, str) and dep in affected for dep in step["depends_on"])
+        }
+        if new_ids <= affected:
+            break
+        affected.update(new_ids)
+    for step in steps:
+        if (isinstance(step, dict) and step.get("step_id") in affected - {failed_id}
+                and step.get("status") not in ("running", "done", "failed", "skipped")):
+            step["status"] = "skipped"
+            reasons[step["step_id"]] = f"直接或间接依赖失败步骤 {failed_id}"
+            print(f"步骤 {step['step_id']} 最终状态：skipped")
+
+
+def json_safe(value):
+    """无效计划中的非有限数值写为 null，保证拒绝日志仍是标准 JSON。"""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [json_safe(item) for item in value]
+    return value
+
+
 def write_log_event(plan_version, event, step_id=None, input_data=None, output=None,
                     decision=None, cost=None, reset=False):
     """按项目执行日志契约追加一条 JSONL 事件。"""
@@ -150,20 +240,51 @@ def write_log_event(plan_version, event, step_id=None, input_data=None, output=N
     }
     mode = "w" if reset else "a"
     with LOG_PATH.open(mode, encoding="utf-8") as log_file:
-        log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        log_file.write(json.dumps(json_safe(entry), ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def run_agent_loop(plan, scenario):
     completed_results = {}
     skipped_reasons = {}
-    plan_version = plan["plan_version"]
+    error, problem_index = validate_plan(plan)
+    plan_version = plan.get("plan_version") if isinstance(plan, dict) else None
+    if not isinstance(plan_version, str):
+        plan_version = None
 
     write_log_event(
         plan_version,
         "plan",
-        input_data=plan,
+        input_data=plan if isinstance(plan, dict) else None,
+        decision=f"拒绝执行：{error}" if error else None,
         reset=True,
     )
+    if error:
+        print(f"计划校验失败：{error}")
+        steps = plan.get("steps", []) if isinstance(plan, dict) else []
+        if not isinstance(steps, list):
+            steps = []
+        if problem_index is not None:
+            steps[problem_index]["status"] = "failed"
+            skip_dependents(steps, steps[problem_index]["step_id"], skipped_reasons)
+        else:
+            for step in steps:
+                if isinstance(step, dict) and step.get("status") not in ("running", "done", "failed", "skipped"):
+                    step["status"] = "skipped"
+                    if isinstance(step.get("step_id"), str):
+                        skipped_reasons[step["step_id"]] = error
+        statuses = {
+            step["step_id"]: step.get("status") for step in steps
+            if isinstance(step, dict) and isinstance(step.get("step_id"), str)
+        }
+        for step_id, status in statuses.items():
+            print(f"{step_id}={status}")
+        write_log_event(
+            plan_version, "final",
+            output={"answer": None, "step_statuses": statuses,
+                    "skipped_reasons": skipped_reasons},
+            decision=f"计划校验失败：{error}",
+        )
+        return None
 
     for step in plan["steps"]:
         if step["status"] != "pending":
@@ -193,22 +314,6 @@ def run_agent_loop(plan, scenario):
 
         for attempt in range(max_retry + 1):
             call_input = {"tool_id": step["tool_id"], "args": step["args"]}
-            if step["tool_id"] not in TOOL_ALLOWLIST:
-                rejection_reason = (
-                    f"拒绝执行：tool_id {step['tool_id']} 不在工具白名单中"
-                )
-                write_log_event(
-                    plan_version,
-                    "call",
-                    step_id=step["step_id"],
-                    input_data=call_input,
-                    decision=rejection_reason,
-                )
-                print(rejection_reason)
-                step["status"] = "failed"
-                print(f"步骤 {step['step_id']} 最终状态：{step['status']}")
-                break
-
             write_log_event(
                 plan_version,
                 "call",
@@ -253,12 +358,7 @@ def run_agent_loop(plan, scenario):
             print(f"步骤 {step['step_id']} 第一次失败，准备重试。")
 
         if step["status"] != "done":
-            for dependent in plan["steps"]:
-                if dependent["status"] == "pending" and step["step_id"] in dependent["depends_on"]:
-                    dependent["status"] = "skipped"
-                    reason = f"依赖步骤 {step['step_id']} 状态为 {step['status']}"
-                    skipped_reasons[dependent["step_id"]] = reason
-                    print(f"步骤 {dependent['step_id']} 最终状态：{dependent['status']}")
+            skip_dependents(plan["steps"], step["step_id"], skipped_reasons)
             break
 
     print("最终步骤状态：")
