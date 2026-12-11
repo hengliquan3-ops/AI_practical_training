@@ -284,3 +284,71 @@ class PlannerV1Tests(TestCase):
             self.planner.replan(plan=current, step_results={"s1": failure},
                                 failed_result=failure, tool_meta={"schema_version": "1.0", "tools": []})
         self.request_json.assert_not_called()
+
+    def test_create_rejects_invented_tool_for_an_unsupported_objective(self):
+        proposed = _plan()
+        proposed["steps"][0]["tool_id"] = "travel.book_flight"
+        self.request_json.return_value = proposed
+
+        with self.assertRaisesRegex(self.contracts.PlanValidationError, "unknown tool"):
+            self.planner.create_plan(objective="帮我订一张去西安的机票", tool_meta=TOOLS)
+
+        self.request_json.assert_called_once()
+
+    def test_rejects_undeclared_retry_policy_fields(self):
+        plan = _plan()
+        plan["steps"][0]["retry_policy"]["backoff_seconds"] = 2
+        with self.assertRaisesRegex(self.contracts.PlanValidationError, "only max_retry and timeout_s"):
+            self.planner.validate_plan_semantics(plan=plan, tool_meta=TOOLS)
+
+    def test_rejects_a_dependency_on_an_absent_step(self):
+        plan = _plan()
+        plan["steps"][1]["depends_on"].append("s99")
+        with self.assertRaisesRegex(self.contracts.PlanValidationError, "existing step IDs"):
+            self.planner.validate_plan_semantics(plan=plan, tool_meta=TOOLS)
+
+    def test_rejects_references_to_array_indexes(self):
+        tools = deepcopy(TOOLS)
+        tools["tools"][0]["result_schema"]["properties"]["candidates"] = {
+            "type": "array", "items": {"type": "string"},
+        }
+        for path in ("s1.result.candidates.0", "s1.result.candidates[0]"):
+            with self.subTest(path=path):
+                plan = _plan()
+                plan["steps"][1]["args"]["target_id"] = {"$ref": path}
+                with self.assertRaisesRegex(self.contracts.PlanValidationError, "unknown result field"):
+                    self.planner.validate_plan_semantics(plan=plan, tool_meta=tools)
+
+    def test_bad_args_replan_rejects_reusing_the_same_reference_to_a_completed_step(self):
+        current = _plan()
+        current["steps"][0]["status"] = "done"
+        current["steps"][1]["status"] = "failed"
+        independent = deepcopy(current["steps"][0])
+        independent.update(step_id="s3", status="pending")
+        current["steps"].append(independent)
+        proposed = deepcopy(current)
+        proposed["steps"][2]["retry_policy"]["timeout_s"] = 20
+        proposed["replan_reason"] = "只调整旁支超时"
+        self.request_json.return_value = proposed
+        failure = _failed_result(current["steps"][1], "bad_args")
+        results = {"s1": {"ok": True, "result": {"candidate_target_id": "target_001"}},
+                   "s2": failure}
+
+        with self.assertRaisesRegex(self.contracts.PlanValidationError, "change the failed arguments"):
+            self.planner.replan(plan=current, step_results=results,
+                                failed_result=failure, tool_meta=TOOLS)
+
+    def test_replan_can_repair_an_unfinished_source_of_the_same_reference(self):
+        current = _plan()
+        current["steps"][1]["status"] = "failed"
+        proposed = deepcopy(current)
+        proposed["steps"][0]["args"]["area_id"] = "area_a_normalized"
+        proposed["replan_reason"] = "修复还没有成功执行的上游步骤"
+        self.request_json.return_value = proposed
+        failure = _failed_result(current["steps"][1], "bad_args")
+
+        candidate = self.planner.replan(plan=current, step_results={"s2": failure},
+                                        failed_result=failure, tool_meta=TOOLS)
+
+        self.assertEqual(candidate["steps"][0]["args"], {"area_id": "area_a_normalized"})
+        self.assertEqual(candidate["steps"][1]["args"]["target_id"], REF)

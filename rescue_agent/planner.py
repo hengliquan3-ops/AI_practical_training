@@ -13,7 +13,7 @@ from .contracts import PlanningError, PlanValidationError
 from .planning_rules import PLAN_RULES, RECOVERY_BY_ERROR, REPLAN_RULES
 
 if TYPE_CHECKING:
-    from .contracts import Plan, ToolResult
+    from .contracts import Plan, PlanStep, ToolResult
 
 
 _LEGACY_REFERENCE = re.compile(r"\{\{[^{}]*\}\}|\$\{[^{}]*\}|\$s[0-9]+\b")
@@ -166,10 +166,12 @@ def _check_args(args, schema, dependencies, steps, tools, label, guarded_ref):
 
 
 def _check_retry_policy(step_id: str, policy: dict) -> None:
-    retries = policy.get("max_retry") if isinstance(policy, dict) else None
+    if not isinstance(policy, dict) or policy.keys() != {"max_retry", "timeout_s"}:
+        raise PlanValidationError(f"{step_id}: retry_policy must contain only max_retry and timeout_s.")
+    retries = policy["max_retry"]
     if type(retries) is not int or retries < 0:
         raise PlanValidationError(f"{step_id}: max_retry must be a nonnegative integer.")
-    timeout = policy.get("timeout_s")
+    timeout = policy["timeout_s"]
     if type(timeout) not in (int, float) or timeout <= 0 or (
         isinstance(timeout, float) and not isfinite(timeout)
     ):
@@ -218,15 +220,26 @@ def create_plan(*, objective: str, tool_meta: dict) -> Plan:
     return plan
 
 
-def _contains_reference(value) -> bool:
+def _reference_sources(value):
+    # Argument validation already checked each reference path.
     if isinstance(value, dict):
-        return "$ref" in value or any(_contains_reference(item) for item in value.values())
-    if isinstance(value, list):
-        return any(_contains_reference(item) for item in value)
-    return False
+        if "$ref" in value:
+            yield _FIELD_PATH.fullmatch(value["$ref"])[1]
+        else:
+            for item in value.values():
+                yield from _reference_sources(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _reference_sources(item)
 
 
-def _check_bad_args_repair(failed_step: str, original_steps: dict, updated_steps: list) -> None:
+def _is_completed(step: PlanStep, step_results: dict[str, ToolResult]) -> bool:
+    return step["status"] == "done" or step_results.get(step["step_id"], {}).get("ok") is True
+
+
+def _check_bad_args_repair(
+    failed_step: str, original_steps: dict, updated_steps: list, step_results: dict[str, ToolResult]
+) -> None:
     updated_by_id = {step["step_id"]: step for step in updated_steps}
     # Comparing JSON preserves the distinction between booleans and numbers.
     if json.dumps(updated_by_id, sort_keys=True) == json.dumps(original_steps, sort_keys=True):
@@ -234,9 +247,13 @@ def _check_bad_args_repair(failed_step: str, original_steps: dict, updated_steps
 
     original = original_steps[failed_step]
     updated = updated_by_id[failed_step]
-    if updated["tool_id"] != original["tool_id"] or _contains_reference(updated["args"]):
+    if updated["tool_id"] != original["tool_id"]:
         return
-    if json.dumps(updated["args"], sort_keys=True) == json.dumps(original["args"], sort_keys=True):
+    if json.dumps(updated["args"], sort_keys=True) != json.dumps(original["args"], sort_keys=True):
+        return
+    # Unchanged references can yield different parameters only if a source still has work to do.
+    if all(_is_completed(updated_by_id[source], step_results)
+           for source in _reference_sources(updated["args"])):
         raise PlanValidationError(f"{failed_step}: bad_args repair must change the failed arguments.")
 
 
@@ -276,7 +293,7 @@ def replan(
     for step_id, step in proposed.items():
         if step_id in original_steps:
             original = original_steps[step_id]
-            if original["status"] == "done" or step_results.get(step_id, {}).get("ok") is True:
+            if _is_completed(original, step_results):
                 step = deepcopy(original)
             else:
                 step["status"] = original["status"]
@@ -287,5 +304,5 @@ def replan(
                      status=plan["status"], steps=updated_steps)
     validate_plan_semantics(plan=candidate, tool_meta=tool_meta)
     if error_type == "bad_args":
-        _check_bad_args_repair(failed_step, original_steps, updated_steps)
+        _check_bad_args_repair(failed_step, original_steps, updated_steps, step_results)
     return candidate

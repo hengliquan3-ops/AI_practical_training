@@ -3,12 +3,14 @@
 PLAN_RULES = """根据用户目标和提供的工具元信息，生成一个 JSON 计划对象。
 原样保留 objective，steps 中为每步写 step_id、tool_id、args、depends_on、
 condition 和 retry_policy。只使用本次工具快照中的 tool_id，参数遵守 input_schema。
+不得编造工具或添加 input_schema 不允许的参数。清单无法支持目标时，不用无关步骤
+凑计划，不声称目标已完成。
 depends_on 只记录步骤依赖。无业务条件时 condition 为 null；有条件时仅使用
 {"op":"not_null","value":{"$ref":"s1.result.candidate_target_id"}} 这种结构。
 参数引用只能使用独立对象 {"$ref":"s1.result.candidate_target_id"}。
 引用的步骤必须出现在本步 depends_on，字段必须在该工具的 result_schema 中。
 引用保持原类型。不得使用字符串插值、数组下标或编造格式化工具。
-retry_policy 包含非负整数 max_retry 和有限正数 timeout_s。
+retry_policy 只包含非负整数 max_retry 和有限正数 timeout_s，退避由主循环决定。
 状态与版本由 Planner 和主循环按运行阶段处理。只返回计划，不执行工具。"""
 
 REPLAN_RULES = """返回完整的候选计划，保留原始目标和所有既有步骤 ID。
