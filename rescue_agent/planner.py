@@ -218,6 +218,28 @@ def create_plan(*, objective: str, tool_meta: dict) -> Plan:
     return plan
 
 
+def _contains_reference(value) -> bool:
+    if isinstance(value, dict):
+        return "$ref" in value or any(_contains_reference(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_reference(item) for item in value)
+    return False
+
+
+def _check_bad_args_repair(failed_step: str, original_steps: dict, updated_steps: list) -> None:
+    updated_by_id = {step["step_id"]: step for step in updated_steps}
+    # Comparing JSON preserves the distinction between booleans and numbers.
+    if json.dumps(updated_by_id, sort_keys=True) == json.dumps(original_steps, sort_keys=True):
+        raise PlanValidationError("A bad_args replan must change the uncompleted work.")
+
+    original = original_steps[failed_step]
+    updated = updated_by_id[failed_step]
+    if updated["tool_id"] != original["tool_id"] or _contains_reference(updated["args"]):
+        return
+    if json.dumps(updated["args"], sort_keys=True) == json.dumps(original["args"], sort_keys=True):
+        raise PlanValidationError(f"{failed_step}: bad_args repair must change the failed arguments.")
+
+
 def replan(
     *, plan: Plan, step_results: dict[str, ToolResult], failed_result: ToolResult, tool_meta: dict
 ) -> Plan:
@@ -264,7 +286,6 @@ def replan(
     candidate.update(plan_version=plan["plan_version"], objective=plan["objective"],
                      status=plan["status"], steps=updated_steps)
     validate_plan_semantics(plan=candidate, tool_meta=tool_meta)
-    if error_type == "bad_args" and all(step == original_steps.get(step["step_id"])
-                                       for step in updated_steps):
-        raise PlanValidationError("A bad_args replan must change the uncompleted work.")
+    if error_type == "bad_args":
+        _check_bad_args_repair(failed_step, original_steps, updated_steps)
     return candidate

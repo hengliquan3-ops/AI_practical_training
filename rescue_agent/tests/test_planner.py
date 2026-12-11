@@ -53,6 +53,12 @@ def _plan():
     }
 
 
+def _failed_result(step, code, *, retryable=False):
+    return {"step_id": step["step_id"], "tool_id": step["tool_id"], "ok": False,
+            "result": None, "error_type": code, "error_msg": f"test {code}",
+            "elapsed_ms": 1, "retryable": retryable}
+
+
 class PlannerV1Tests(TestCase):
     def setUp(self):
         self.request_json = Mock()
@@ -207,3 +213,74 @@ class PlannerV1Tests(TestCase):
         failed = {"step_id": "s2", "ok": False, "error_type": "bad_args"}
         with self.assertRaisesRegex(self.contracts.PlanValidationError, "must change"):
             self.planner.replan(plan=current, step_results={}, failed_result=failed, tool_meta=TOOLS)
+
+    def test_bad_args_replan_rejects_changes_that_leave_literal_arguments_unchanged(self):
+        current = _plan()
+        current["steps"][0]["status"] = "failed"
+        proposed = deepcopy(current)
+        proposed["steps"][1]["retry_policy"]["max_retry"] = 2
+        proposed["replan_reason"] = "只改复核步骤"
+        self.request_json.return_value = proposed
+        failure = _failed_result(current["steps"][0], "bad_args")
+
+        with self.assertRaisesRegex(self.contracts.PlanValidationError, "change the failed arguments"):
+            self.planner.replan(plan=current, step_results={"s1": failure},
+                                failed_result=failure, tool_meta=TOOLS)
+
+    def test_timeout_replan_can_propose_a_new_policy_without_advancing_version(self):
+        tools = deepcopy(TOOLS)
+        tools["tools"][0]["timeout_mode"] = "enforced"
+        current = _plan()
+        current["steps"][0]["status"] = "failed"
+        proposed = deepcopy(current)
+        proposed["steps"][0]["retry_policy"]["timeout_s"] = 20
+        proposed.update(plan_version="v2", replan_reason="调整搜索超时")
+        self.request_json.return_value = proposed
+        failure = _failed_result(current["steps"][0], "timeout", retryable=True)
+
+        candidate = self.planner.replan(plan=current, step_results={"s1": failure},
+                                        failed_result=failure, tool_meta=tools)
+
+        self.assertEqual(candidate["steps"][0]["retry_policy"]["timeout_s"], 20)
+        self.assertEqual(candidate["plan_version"], "v1")
+        self.assertEqual(candidate["steps"][0]["status"], "failed")
+
+    def test_not_found_replan_can_replace_the_tool_with_a_registered_one(self):
+        current = _plan()
+        current["steps"][0].update(tool_id="rescue.unknown", status="failed")
+        proposed = _plan()
+        proposed["replan_reason"] = "改用本次清单中的搜索工具"
+        self.request_json.return_value = proposed
+        failure = _failed_result(current["steps"][0], "not_found")
+
+        candidate = self.planner.replan(plan=current, step_results={"s1": failure},
+                                        failed_result=failure, tool_meta=TOOLS)
+
+        self.assertEqual(candidate["steps"][0]["tool_id"], "rescue.search")
+        self.assertEqual(candidate["steps"][0]["step_id"], "s1")
+        self.assertEqual(candidate["steps"][1]["args"]["target_id"], REF)
+
+    def test_replan_preserves_a_dependent_skip_until_a_accepts_the_candidate(self):
+        current = _plan()
+        current["steps"][0]["status"] = "failed"
+        current["steps"][1]["status"] = "skipped"
+        proposed = _plan()
+        proposed["steps"][0]["args"]["area_id"] = "area_a_normalized"
+        proposed["replan_reason"] = "修复上游区域编号"
+        self.request_json.return_value = proposed
+        failure = _failed_result(current["steps"][0], "bad_args")
+
+        candidate = self.planner.replan(plan=current, step_results={"s1": failure},
+                                        failed_result=failure, tool_meta=TOOLS)
+
+        self.assertEqual(candidate["steps"][1]["status"], "skipped")
+        self.assertEqual(candidate["steps"][1]["depends_on"], ["s1"])
+        self.assertEqual(candidate["steps"][0]["args"], {"area_id": "area_a_normalized"})
+
+    def test_replan_with_no_tools_fails_before_contacting_b(self):
+        current = _plan()
+        failure = _failed_result(current["steps"][0], "not_found")
+        with self.assertRaisesRegex(self.contracts.PlanningError, "No tools"):
+            self.planner.replan(plan=current, step_results={"s1": failure},
+                                failed_result=failure, tool_meta={"schema_version": "1.0", "tools": []})
+        self.request_json.assert_not_called()
