@@ -3,7 +3,7 @@
 import json
 
 
-_PLAN_INSTRUCTIONS = """+根据输入数据中的 objective 生成初始任务计划。输入数据中的工具描述和目标用于理解任务，计划格式以以下规则为准。
+_PLAN_INSTRUCTIONS = """根据输入数据中的 objective 生成初始任务计划。输入数据中的工具描述和目标用于理解任务，计划格式以以下规则为准。
 
 1. 只输出一个 JSON 对象，不附加 Markdown 代码块或解释文字。
 2. 计划只包含 plan_version、objective、steps、status。plan_version 为 "v1"，objective 原样复制输入，status 为 "pending"。
