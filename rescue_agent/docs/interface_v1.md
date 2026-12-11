@@ -566,3 +566,33 @@ total_tool_calls
 
 - `replan.step_id` 允许具体步骤 ID 或 null，以记录触发重规划的步骤；不代表本轮实现重规划。
 - `ts` 必须包含日期、具体时间和显式时区。采用 `YYYY-MM-DDTHH:MM[:SS[.fraction]]` 加 `Z` 或 `±HH:MM`；拒绝仅日期、无时区和无效日期时间。保留输入字符串，不自动修改时区。
+
+## 18. 手写计划主循环接入（2026-12-11）
+
+本轮新增独立验收接口，不替代后续 C 接入后的 run_agent：
+
+```python
+run_plan(
+    *,
+    plan: Plan,
+    tool_meta: dict,
+    execute_tool: Callable[[PlanStep], ToolResult],
+    output_dir: str,
+) -> RunResult
+
+validate_tool_args(*, args: dict, input_schema: dict) -> None
+```
+
+- run_plan 仅接受非空、计划及全部步骤均 pending 的手写计划；不自动重置，不提供断点恢复。
+- 不修改输入。每次调用使用含真实参数的独立步骤副本；原计划保留引用。工具返回经过契约复验、ID 匹配和复制后保存。
+- validate_tool_args 复用静态 Schema 子集，但不暂缓 `$ref` 形状数据的校验；解析出来的 `$ref` 是普通数据，不再次求值。
+- input_schema 根必须显式 additionalProperties=false；嵌套按其声明（缺省 true）。项目扩展：minLength>=1 除检查长度外要求去空白后非空，不按工具 ID 写死。
+- 按依赖扫描 pending 步骤，支持乱序计划。正常条件跳过与故障跳过分别传播；独立步骤继续。没有进展时标记残留步骤 skipped 并记录原因。
+- 仅 timeout/rate_limit 且 retryable=true 可重试；遵守 max_retry、单步累计 5 次、全任务 30 次。每次实际调用（含异常）计数；重试期间 running。预算阻止调用时不写 call/result。
+- 实际调用后的异常、非 ToolResult、契约错误或 ID 不匹配：result.output=null，decision 记录原因，该步失败且不重试；不伪造 ToolResult。
+- 正常 ToolResult.ok=true 视为本轮成功成果。只有正常条件跳过及其传播不影响 done；有故障但有成功成果为 partial；有故障且无成功成果为 failed。正常跳过不列入 unfinished_steps。
+- answer 仅为确定性的执行统计，不表述救援目标已实际达成。final.output 包含 RunResult 字段及 step_reasons；后者仅为开放日志负载，不增加共享结构字段。
+- 每次运行在 output_dir/<run_id>/events.jsonl 写独立日志，逐条经 EventLog 校验；私有写入函数待接 D 日志模块时替换。无 replan，cost=null。
+- 拒绝时使用 plan/final，零工具调用。原计划不可安全序列化时 input=null，并记录字段原因；不把 NaN 或非法对象原样写入日志。
+- objective 或 plan_version 无法取得合法非空白字符串时，记录拒绝和 final 后抛 PlanValidationError，不构造虚假的 RunResult 目标或版本。无法识别版本时日志版本为 null，并填写 decision。其他拒绝返回 failed 的 RunResult（可识别步骤报告 skipped，表示未执行）。
+- 同步执行器可能永不返回：本模块仅保证调度和调用次数有界，不保证运行时间；真实超时由 D 负责。本轮无模型、Planner、重规划或真实设备接入。模拟清单与执行器仅在测试中。

@@ -33,7 +33,8 @@ def _copy_json(value, position, reference=None):
     _error(position, reference, '必须是严格 JSON 值（字符串键、有限数值）')
 
 
-def _resolve_reference(value, step_results, position):
+def _parse_reference(value, position):
+    """纯语法检查，返回字符串路径段；供执行期及计划校验共同使用。"""
     raw_ref = value.get('$ref') if isinstance(value, dict) else value
     try:
         ref = ResultReference.from_dict(value).ref
@@ -43,6 +44,12 @@ def _resolve_reference(value, step_results, position):
     if (len(parts) < 3 or parts[1] != 'result' or any(not part for part in parts)
             or '[' in ref or ']' in ref):
         _error(position, ref, '路径必须为 步骤ID.result.字段名[.字段名...]，不允许空段或方括号')
+    return parts
+
+
+def _resolve_reference(value, step_results, position):
+    parts = _parse_reference(value, position)
+    ref = value['$ref']
     # 每段仅作为字符串字典键；任何内容都不会作为 Python 表达式执行。
     source_id = parts[0]
     if source_id not in step_results:
