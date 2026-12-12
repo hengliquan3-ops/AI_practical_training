@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# 运行产物（不许进仓库）
+runs/
+outputs/
+*.log
+debug_*.txt
+calc_result.txt
+reminder.txt
+
+# 环境与密钥（绝不进仓库）
+.env
+.env.*
+secrets/
+*.key
+*.pem
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
