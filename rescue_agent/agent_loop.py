@@ -1,4 +1,4 @@
-"""执行手写计划；无模型、重规划或真实超时控制。
+"""规划入口与手写计划共享的执行循环。
 
 同步执行器可能永不返回。本模块仅保证调度和调用次数有界，不保证运行时间。
 """
@@ -12,10 +12,13 @@ from uuid import uuid4
 
 from .binding import evaluate_condition, resolve_args
 from .contracts import (
-    BindingError, EventLog, Plan, PlanStatus, PlanStep, PlanValidationError,
+    BindingError, EventLog, ModelOutputError, Plan, PlanningError, PlanStatus,
+    PlanStep, PlanValidationError,
     RunContext, RunResult, StepStatus, ToolCatalog, ToolError, ToolResult,
 )
 from .plan_validator import validate_plan, validate_tool_args
+from .tool_executor import execute_tool as _execute_tool
+from .tool_registry import get_tool_meta
 
 
 _STEP_CALL_LIMIT = 5
@@ -60,19 +63,69 @@ def _reject(plan, log_path, run_id, reason, snapshot):
     return result
 
 
-def run_plan(*, plan: Plan, tool_meta: dict,
-             execute_tool: Callable[[PlanStep], ToolResult], output_dir: str) -> RunResult:
-    """执行全 pending、非空手写计划。输入与执行器返回对象均不原地修改。"""
+def _new_run(output_dir: str) -> tuple[str, Path]:
     run_id = f'run_{uuid4().hex}'
     directory = Path(output_dir) / run_id
     directory.mkdir(parents=True, exist_ok=False)
-    log_path = directory / 'events.jsonl'
+    return run_id, directory / 'events.jsonl'
+
+
+def _create_plan(*, objective: str, tool_meta: dict) -> Plan:
+    """延迟加载 C；测试可替换此入口。"""
+    try:
+        from .planner import create_plan
+    except ModuleNotFoundError as exc:
+        if exc.name != f'{__package__}.planner':
+            raise
+        raise PlanningError('C 的 planner 模块尚未接入') from exc
+    return create_plan(objective=objective, tool_meta=tool_meta)
+
+
+def _execute_step_with_d(step: PlanStep) -> ToolResult:
+    return ToolResult.from_dict(_execute_tool(step.to_dict()))
+
+
+def run_agent(*, objective: str, output_dir: str) -> RunResult:
+    """通过 C 获取首版计划，并用同一工具清单执行。"""
+    run_id, log_path = _new_run(output_dir)
+    tool_meta = get_tool_meta()
+    try:
+        plan = _create_plan(objective=objective, tool_meta=tool_meta)
+    except (ModelOutputError, PlanningError) as exc:
+        # 异常正文可能包含模型响应、请求详情或凭据。
+        reason = ('ModelOutputError：模型输出无法形成有效计划'
+                  if isinstance(exc, ModelOutputError)
+                  else 'PlanningError：规划器未能生成计划')
+        _append_event(log_path, event='plan', version=None, decision=reason)
+        _append_event(log_path, event='final', version=None, output={'status': 'failed'},
+                      decision=reason)
+        raise
+
+    return _run_plan(plan=plan, tool_meta=tool_meta, execute_tool=_execute_step_with_d,
+                     run_id=run_id, log_path=log_path, expected_objective=objective)
+
+
+def run_plan(*, plan: Plan, tool_meta: dict,
+             execute_tool: Callable[[PlanStep], ToolResult], output_dir: str) -> RunResult:
+    """执行全 pending、非空手写计划。输入与执行器返回对象均不原地修改。"""
+    run_id, log_path = _new_run(output_dir)
+    return _run_plan(plan=plan, tool_meta=tool_meta, execute_tool=execute_tool,
+                     run_id=run_id, log_path=log_path)
+
+
+def _run_plan(*, plan: Plan, tool_meta: dict, execute_tool: Callable[[PlanStep], ToolResult],
+              run_id: str, log_path: Path, expected_objective: str | None = None) -> RunResult:
     snapshot = None
     try:
         if not isinstance(plan, Plan):
             raise PlanValidationError('plan: 必须是 Plan')
         # to_dict 校验并复制；失败时不将非法内容放入日志。
         snapshot = plan.to_dict()
+        if expected_objective is not None:
+            if plan.objective != expected_objective:
+                raise PlanValidationError('plan.objective: 必须与原始目标一致')
+            if plan.plan_version != 'v1':
+                raise PlanValidationError('plan.plan_version: 首版计划必须为 v1')
         validate_plan(plan=plan, tool_meta=tool_meta)
         if not plan.objective.strip():
             raise PlanValidationError('plan.objective: 不得为空白')
