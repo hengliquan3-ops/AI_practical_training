@@ -596,3 +596,11 @@ validate_tool_args(*, args: dict, input_schema: dict) -> None
 - 拒绝时使用 plan/final，零工具调用。原计划不可安全序列化时 input=null，并记录字段原因；不把 NaN 或非法对象原样写入日志。
 - objective 或 plan_version 无法取得合法非空白字符串时，记录拒绝和 final 后抛 PlanValidationError，不构造虚假的 RunResult 目标或版本。无法识别版本时日志版本为 null，并填写 decision。其他拒绝返回 failed 的 RunResult（可识别步骤报告 skipped，表示未执行）。
 - 同步执行器可能永不返回：本模块仅保证调度和调用次数有界，不保证运行时间；真实超时由 D 负责。本轮无模型、Planner、重规划或真实设备接入。模拟清单与执行器仅在测试中。
+
+## 19. 规划入口与 D 执行
+
+`run_agent(*, objective: str, output_dir: str) -> RunResult` 每次获取一次 D 的工具清单。C 的 `create_plan` 接收原始目标和该快照，A 以同一快照校验计划与执行参数。首版计划须保留原始目标，版本为 `v1`，包含至少一个步骤，且计划和全部步骤均为 `pending`。通过后，A 复用 `run_plan` 的执行流程，以步骤字典调用 D 并将返回值转换为 `ToolResult`。
+
+一次运行只分配一个运行 ID，日志位于 `output_dir/<run_id>/events.jsonl`。C 抛出 `ModelOutputError` 或 `PlanningError` 时，A 写入 `plan → final` 后重新抛出原异常。两条日志的 `plan_version` 均为 `null`，`decision` 使用固定的错误类别摘要，`final.output.status` 为 `failed`。A 在此路径调用 C 一次，工具调用数为零。
+
+C 尚未接入时，验收通过替换内部规划入口提供计划或异常。执行路径使用已接入的 D 工具模块。
