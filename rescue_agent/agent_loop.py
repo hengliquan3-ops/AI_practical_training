@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from .tool_registry import get_tool_meta
 
 _STEP_CALL_LIMIT = 5
 _TOTAL_CALL_LIMIT = 30
+_REPLAN_LIMIT = 2
 
 
 def _append_event(log_path, *, event, version, step_id=None, input=None,
@@ -102,7 +104,8 @@ def run_agent(*, objective: str, output_dir: str) -> RunResult:
         raise
 
     return _run_plan(plan=plan, tool_meta=tool_meta, execute_tool=_execute_step_with_d,
-                     run_id=run_id, log_path=log_path, expected_objective=objective)
+                     run_id=run_id, log_path=log_path, expected_objective=objective,
+                     enable_replan=True)
 
 
 def run_plan(*, plan: Plan, tool_meta: dict,
@@ -113,8 +116,36 @@ def run_plan(*, plan: Plan, tool_meta: dict,
                      run_id=run_id, log_path=log_path)
 
 
+def _accept_recovery(current: Plan, candidate: Plan, failed_id: str, tool_meta: dict) -> Plan:
+    if not isinstance(candidate, Plan):
+        raise PlanValidationError('重规划候选必须为 Plan')
+    recovered = Plan.from_dict(candidate.to_dict())
+    validate_plan(plan=recovered, tool_meta=tool_meta)
+    if (recovered.objective != current.objective
+            or recovered.plan_version != current.plan_version
+            or recovered.status != current.status
+            or not recovered.replan_reason.strip()):
+        raise PlanValidationError('重规划候选修改了计划标识或缺少原因')
+    original = {step.step_id: step for step in current.steps}
+    updated = {step.step_id: step for step in recovered.steps}
+    if updated.keys() != original.keys():
+        raise PlanValidationError('本轮恢复要求保留原步骤 ID')
+    for step_id, step in updated.items():
+        before = original[step_id].to_dict()
+        after = step.to_dict()
+        if step_id == failed_id:
+            # 首轮恢复只允许重试同一个模拟复核，保留绑定、条件和依赖。
+            after['retry_policy'] = before['retry_policy']
+        if json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True):
+            raise PlanValidationError('候选修改了本轮恢复范围之外的字段')
+    updated[failed_id].status = StepStatus.PENDING
+    recovered.plan_version = f'v{int(current.plan_version[1:]) + 1}'
+    return recovered
+
+
 def _run_plan(*, plan: Plan, tool_meta: dict, execute_tool: Callable[[PlanStep], ToolResult],
-              run_id: str, log_path: Path, expected_objective: str | None = None) -> RunResult:
+              run_id: str, log_path: Path, expected_objective: str | None = None,
+              enable_replan: bool = False) -> RunResult:
     snapshot = None
     try:
         if not isinstance(plan, Plan):
@@ -201,7 +232,44 @@ def _run_plan(*, plan: Plan, tool_meta: dict, execute_tool: Callable[[PlanStep],
             _append_event(log_path, event='result', version=internal_plan.plan_version,
                           step_id=expected_step, output=result.to_dict(), decision=decision)
             if not retry:
-                return
+                return result if not result.ok else None
+
+    def try_recovery(step, failure):
+        if (not enable_replan or failure is None
+                or step.tool_id != 'rescue.verify_target'
+                or tools[step.tool_id].mode != 'simulated'
+                or failure.error_type != ToolError.TIMEOUT or not failure.retryable
+                or not any(steps[key].tool_id == 'rescue.search'
+                           and steps[key].status == StepStatus.DONE for key in step.depends_on)
+                or context.replan_count >= _REPLAN_LIMIT
+                or context.step_call_counts[step.step_id] >= _STEP_CALL_LIMIT
+                or context.total_tool_calls >= _TOTAL_CALL_LIMIT):
+            return None
+
+        from .planner import replan
+
+        context.replan_count += 1
+        version = internal_plan.plan_version
+        try:
+            candidate = replan(
+                plan=copy.deepcopy(internal_plan),
+                step_results=copy.deepcopy(context.step_results),
+                failed_result=copy.deepcopy(failure),
+                tool_meta=tool_meta,
+            )
+            recovered = _accept_recovery(internal_plan, candidate, step.step_id, tool_meta)
+        except (ModelOutputError, PlanningError, PlanValidationError, ValueError) as exc:
+            # 不把模型正文或凭据带进日志。
+            _append_event(log_path, event='replan', version=version, step_id=step.step_id,
+                          decision=f'重规划未接纳：{type(exc).__name__}')
+            return None
+
+        _append_event(log_path, event='replan', version=version, step_id=step.step_id,
+                      output={'accepted_plan_version': recovered.plan_version,
+                              'resumed_step_ids': [step.step_id]},
+                      decision='接纳模拟复核恢复，保留已完成步骤和结果')
+        reasons.pop(step.step_id, None)
+        return recovered
 
     while any(step.status == StepStatus.PENDING for step in internal_plan.steps):
         progress = False
@@ -236,7 +304,13 @@ def _run_plan(*, plan: Plan, tool_meta: dict, execute_tool: Callable[[PlanStep],
                 fail(step, f'条件/引用/真实参数校验失败：{exc}')
                 continue
             step.status = StepStatus.RUNNING
-            execute_step(step, args)
+            failure = execute_step(step, args)
+            recovered = try_recovery(step, failure)
+            if recovered is not None:
+                internal_plan = recovered
+                context.plan = recovered
+                steps = {item.step_id: item for item in recovered.steps}
+                break  # 用新计划重新挑选可执行步骤。
         if not progress:
             for step in internal_plan.steps:
                 if step.status == StepStatus.PENDING:
