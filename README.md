@@ -47,3 +47,15 @@ C 的入口在 [planner.py](rescue_agent/planner.py)。`create_plan()` 通过 B 
 - [Day 7 复核记录](docs/notes/c-day7.md)
 - [重规划决策表](docs/decision_table.md)
 - [Planner 坏例库](docs/bad_cases.md)
+
+## 本地可视化演示
+
+在仓库根目录运行：
+
+```bash
+python3 -B -m rescue_agent.dashboard
+```
+
+打开 [救援任务控制台](http://127.0.0.1:8765)。可选「发现目标」「无候选目标」和「超时恢复」三个场景，查看步骤依赖、工具调用、计划版本，以及可展开的事件详情。运行记录保存在 `outputs/dashboard/<run_id>/events.jsonl`。使用 `--port` 或 `--output-dir` 可修改端口或日志目录。
+
+演示使用离线模型响应与 D 的模拟工具，无需密钥或前端构建。界面样式参考 GitHub 上 MIT 许可的 [Puppertino](https://github.com/codedgar/Puppertino)，页面和图形为本项目实现。

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>救援任务控制台</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><nav class="shell" aria-label="主导航">
+    <a class="brand" href="/"><span class="mark" aria-hidden="true">✚</span> 救援任务控制台</a>
+    <div class="navlinks"><a href="#flow">执行流程</a><a href="#timeline">事件日志</a><span class="online">离线模拟</span></div>
+  </nav></header>
+  <main class="shell">
+    <section class="hero" aria-labelledby="heading">
+      <div class="hero-copy">
+        <p class="eyebrow">RESCUE OPERATIONS</p>
+        <h1 id="heading">无人化救援<br><span>任务演示</span></h1>
+        <p>从区域搜索到目标复核，查看每一次工具调用与计划调整。</p>
+      </div>
+      <div class="radar" aria-hidden="true">
+        <div class="orbit orbit-outer"></div><div class="orbit orbit-inner"></div>
+        <div class="orbit orbit-core"></div><div class="scan"></div><i class="beacon one"></i><i class="beacon two"></i>
+        <span class="radar-caption">SEARCH <b>·</b> VERIFY <b>·</b> RECOVER</span>
+      </div>
+    </section>
+    <section class="card control" aria-labelledby="scenario-heading">
+      <div class="control-main"><h2 id="scenario-heading">选择场景</h2>
+        <fieldset class="segments" aria-label="演示场景">
+          <label><input type="radio" name="scenario" value="target" checked><span>发现目标</span></label>
+          <label><input type="radio" name="scenario" value="empty"><span>无候选目标</span></label>
+          <label><input type="radio" name="scenario" value="recover"><span>超时恢复</span></label>
+        </fieldset>
+        <p id="scenario-note">搜索 area_a，发现候选目标后进行复核。</p>
+      </div>
+      <button class="primary" id="run" type="button">运行演示 <span aria-hidden="true">↗</span></button>
+    </section>
+    <p id="status" class="feedback" role="status" aria-live="polite"></p>
+    <section class="metrics" aria-label="运行概况">
+      <div class="card metric"><span>任务状态</span><strong id="metric-status">未运行</strong></div>
+      <div class="card metric"><span>工具调用</span><strong id="metric-calls">—</strong></div>
+      <div class="card metric"><span>重规划</span><strong id="metric-replans">—</strong></div>
+      <div class="card metric"><span>计划版本</span><strong id="metric-version">—</strong></div>
+    </section>
+    <section class="section" id="flow">
+      <div class="section-head"><h2>执行流程</h2><p id="objective">搜索 → 条件复核</p></div>
+      <div id="steps" class="flow">
+        <article class="card step"><span class="step-code">S1</span><h3>区域搜索</h3><code>rescue.search</code><span class="pill">待运行</span></article>
+        <article class="card step"><span class="step-code">S2</span><h3>候选目标复核</h3><code>rescue.verify_target</code><span class="pill">待运行</span></article>
+      </div>
+    </section>
+    <section class="section" id="timeline">
+      <div class="section-head"><h2>事件日志</h2><label for="history">运行记录 <select id="history"><option value="">暂无运行</option></select></label></div>
+      <div class="card event-card"><p id="event-empty">运行演示后，可展开查看每条事件的参数、结果和决策。</p><ol id="events"></ol></div>
+    </section>
+  </main>
+  <footer class="shell">无人化救援任务规划系统 <span>模拟环境</span></footer>
+</body>
+</html>
