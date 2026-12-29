@@ -11,7 +11,7 @@ git clone --branch feat/c-planner --single-branch https://github.com/hengliquan3
 Set-Location -LiteralPath 'AI_practical_training'
 ```
 
-依次运行 v1.0 Planner 和 Day 3/4 回归。预期分别是 `Ran 22 tests`、`Ran 48 tests`，两组末尾均为 `OK`。测试使用预设模型回复、测试替身和工具清单样例，使用 Python 标准库即可运行。
+依次运行团队 v1.0 测试和 Day 3/4 回归。两组均使用 Python 标准库，模型回复由离线样例提供。C 分支在本次快照上发现 97 个团队测试，通过 86 项，依赖 PR #2 的 11 项会跳过。另有 48 项历史回归。
 
 ```powershell
 python -B -m unittest discover -s rescue_agent/tests -p 'test_*.py'
@@ -38,8 +38,11 @@ foreach ($plannerScenario in @('success', 'failure')) {
 
 ## 团队 v1.0 接入
 
-C 的入口在 `rescue_agent/planner.py`，包括 `create_plan()`、`validate_plan_semantics()` 和 `replan()`。正式端到端运行依赖 A 的共享契约和主循环、B 的模型适配器，以及 D 的工具注册与执行器。联调说明和运行命令应随这些入口一起更新。
+C 的入口在 [planner.py](rescue_agent/planner.py)。`create_plan()` 通过 B 的动态提示词与模型适配器生成共享 `Plan`。独立校验用 `validate_plan_semantics()`。`replan()` 接收共享 `Plan` 与 `ToolResult`，只生成候选，版本和运行状态由 A 管理。
 
+按[固定版本复跑说明](docs/notes/c-integration-20261229-versions.md)在单独目录接入队长 PR #2，可以验证 `run_agent()` 从 C 规划到 D 模拟执行的过程。组合快照预期通过 99 项团队测试和 48 项历史回归。联调用例仅替换 B 的模型网络请求，无需密钥。自动接纳重规划、跨版本恢复和真实模型质量仍待联验。
+
+- [C 模块联调日报与验收结果](docs/notes/c-integration-20261229.md)
 - [团队彩排讲稿](docs/demo_script.md)
 - [Day 7 复核记录](docs/notes/c-day7.md)
 - [重规划决策表](docs/decision_table.md)
