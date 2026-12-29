@@ -604,3 +604,11 @@ validate_tool_args(*, args: dict, input_schema: dict) -> None
 一次运行只分配一个运行 ID，日志位于 `output_dir/<run_id>/events.jsonl`。C 抛出 `ModelOutputError` 或 `PlanningError` 时，A 写入 `plan → final` 后重新抛出原异常。两条日志的 `plan_version` 均为 `null`，`decision` 使用固定的错误类别摘要，`final.output.status` 为 `failed`。A 在此路径调用 C 一次，工具调用数为零。
 
 C 尚未接入时，验收通过替换内部规划入口提供计划或异常。执行路径使用已接入的 D 工具模块。
+
+## 20. 模拟复核超时恢复
+
+- `run_agent()` 在模拟 `rescue.verify_target` 返回可重试的 `timeout`、普通重试已结束且直接依赖中的搜索已成功时，可以调用 `planner.replan()`。`run_plan()` 仍执行调用方提供的固定计划。
+- A 将计划、最近步骤结果、当前失败结果和同一工具清单交给 C。候选必须保留各步骤 ID、状态及计划标识。首轮仅允许修改失败复核的重试策略，其原工具、参数引用、条件和依赖必须保留。
+- 接纳后 A 将失败复核设回 `pending` 并递增计划版本，继续使用同一个运行上下文、已保存的搜索结果和日志文件。其他步骤状态不变。
+- 每次运行最多请求两次重规划，拒绝也占用次数。单步最多五次、全局最多三十次工具调用的约束跨版本累积。
+- `replan` 事件使用触发失败的版本和步骤 ID。接纳时在 `output` 记录新版本及恢复步骤，拒绝时在 `decision` 记录异常类别。后续工具事件使用接纳后的版本。
