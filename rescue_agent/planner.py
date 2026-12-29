@@ -1,308 +1,269 @@
-"""Initial planning, semantic validation and replan candidates for rescue_agent."""
+"""C owns the initial Plan, semantic checks and candidate repairs, never execution."""
 
 from __future__ import annotations
 
 from copy import deepcopy
-from graphlib import CycleError, TopologicalSorter
 import json
-from math import isfinite
 import re
-from typing import TYPE_CHECKING
 
-from .contracts import PlanningError, PlanValidationError
+from . import model_adapter, prompts
+from .binding import resolve_args
+from .contracts import (
+    BindingError, ModelOutputError, Plan, PlanningError, PlanValidationError,
+    ToolCatalog, ToolResult,
+)
+from .plan_validator import validate_plan
 from .planning_rules import PLAN_RULES, RECOVERY_BY_ERROR, REPLAN_RULES
-
-if TYPE_CHECKING:
-    from .contracts import Plan, PlanStep, ToolResult
 
 
 _LEGACY_REFERENCE = re.compile(r"\{\{[^{}]*\}\}|\$\{[^{}]*\}|\$s[0-9]+\b")
-_FIELD_PATH = re.compile(r"([^.\s]+)\.result\.([^.\s]+(?:\.[^.\s]+)*)")
-_JSON_TYPES = {
-    type(None): "null",
-    bool: "boolean",
-    int: "integer",
-    float: "number",
-    str: "string",
-    list: "array",
-    dict: "object",
-}
 
 
-def _request_plan(system_prompt: str, payload: dict) -> dict:
-    from .model_adapter import request_json
-
+def _system_prompt(tool_meta: dict) -> str:
+    """Give B the one runtime catalog that A supplied, without a second user copy."""
     try:
-        user_prompt = json.dumps(payload, ensure_ascii=False, allow_nan=False)
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise PlanningError("Planning inputs must be JSON serializable.") from exc
-    candidate = request_json(system_prompt=system_prompt, user_prompt=user_prompt)
+        catalog = ToolCatalog.from_dict(tool_meta)
+        if not catalog.schema_version.strip() or not catalog.tools:
+            raise PlanningError("No tools or schema version available for planning.")
+        ids = [tool.tool_id for tool in catalog.tools]
+        if len(set(ids)) != len(ids) or any(not name.strip() for name in ids):
+            raise PlanningError("Invalid or duplicate tool ID.")
+        for tool in catalog.tools:
+            for schema in (tool.input_schema, tool.result_schema):
+                if not isinstance(schema.get("properties"), dict):
+                    raise PlanningError("Tool schemas must declare properties.")
+        return prompts.build_system_prompt(tool_meta) + "\n\n" + PLAN_RULES
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise PlanningError("Expected a versioned tool snapshot.") from exc
+
+
+def _request_plan(system_prompt: str, user_prompt: str) -> dict:
+    try:
+        candidate = model_adapter.request_json(system_prompt=system_prompt, user_prompt=user_prompt)
+    except ModelOutputError:
+        raise
+    except model_adapter.ModelOutputError:
+        # B currently has its own exception class. Never expose the HTTP body to A.
+        raise ModelOutputError("Model request or output processing failed.") from None
+    except (ValueError, RecursionError):
+        raise ModelOutputError("Invalid model configuration or response.") from None
     if not isinstance(candidate, dict):
-        raise PlanValidationError("The model must return a plan object.")
+        raise ModelOutputError("Expected one JSON object.")
     return deepcopy(candidate)
 
 
-def _tool_index(tool_meta: dict) -> dict:
-    if not isinstance(tool_meta, dict) or not isinstance(tool_meta.get("tools"), list):
-        raise PlanValidationError("Expected a versioned tool snapshot with a tools list.")
-    schema_version = tool_meta.get("schema_version")
-    if not isinstance(schema_version, str) or not schema_version.strip():
-        raise PlanValidationError("Tool snapshot requires schema_version.")
-
-    index = {}
-    for entry in tool_meta["tools"]:
-        tool_id = entry.get("tool_id") if isinstance(entry, dict) else None
-        if not isinstance(tool_id, str) or not tool_id.strip() or tool_id in index:
-            raise PlanValidationError("Tool snapshot contains an invalid or duplicate tool_id.")
-        for schema_key in ("input_schema", "result_schema"):
-            schema = entry.get(schema_key)
-            if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
-                raise PlanValidationError(f"{tool_id} requires {schema_key}.properties.")
-        index[tool_id] = entry
-    return index
-
-
-def _index_steps(plan: dict) -> dict:
-    steps = plan.get("steps") if isinstance(plan, dict) else None
+def _index_steps(plan: dict) -> dict[str, dict]:
+    steps = plan.get("steps")
     if not isinstance(steps, list) or not steps:
         raise PlanValidationError("Plan requires a nonempty steps list.")
     indexed = {}
     for step in steps:
-        step_id = step.get("step_id") if isinstance(step, dict) else None
-        if not isinstance(step_id, str) or not step_id.strip() or step_id in indexed:
+        key = step.get("step_id") if isinstance(step, dict) else None
+        if not isinstance(key, str) or not key.strip() or key in indexed:
             raise PlanValidationError("Plan contains an invalid or duplicate step_id.")
-        indexed[step_id] = step
+        indexed[key] = step
     return indexed
 
 
-def _dependencies(steps: dict) -> dict:
-    graph = {}
-    for step_id, step in steps.items():
-        dependencies = step.get("depends_on")
-        if not isinstance(dependencies, list) or any(
-            not isinstance(dependency, str) or dependency not in steps
-            for dependency in dependencies
-        ):
-            raise PlanValidationError(f"{step_id}: depends_on must list existing step IDs.")
-        if len(set(dependencies)) != len(dependencies):
-            raise PlanValidationError(f"{step_id}: depends_on repeats a step ID.")
-        graph[step_id] = dependencies
-    try:
-        TopologicalSorter(graph).prepare()
-    except CycleError as exc:
-        raise PlanValidationError("Plan has a dependency cycle.") from exc
-    return graph
+def _result_field(reference: str, outputs: dict) -> dict:
+    # A's validator has already checked the path syntax and direct dependency.
+    source, _, *fields = reference.split(".")
+    schema = outputs[source]
+    for field in fields:
+        properties = schema.get("properties")
+        schema = properties.get(field) if isinstance(properties, dict) else None
+        if not isinstance(schema, dict):
+            raise PlanValidationError(f"Unknown result field in {reference}.")
+    return schema
 
 
-def _schema_types(schema: dict) -> set[str]:
+def _types(schema: dict) -> set[str]:
     declared = schema.get("type")
     if isinstance(declared, str):
         return {declared}
-    if isinstance(declared, list):
+    if isinstance(declared, list) and all(isinstance(item, str) for item in declared):
         return set(declared)
     return set()
 
 
-def _ref_schema(ref: object, dependencies: list[str], steps: dict, tools: dict, label: str):
-    if not isinstance(ref, dict) or ref.keys() != {"$ref"} or not isinstance(ref["$ref"], str):
-        raise PlanValidationError(f"{label}: expected a standalone $ref object.")
-    path = _FIELD_PATH.fullmatch(ref["$ref"])
-    if not path or path[1] not in dependencies:
-        raise PlanValidationError(f"{label}: $ref must point to a step in depends_on.")
-
-    schema = tools[steps[path[1]]["tool_id"]]["result_schema"]
-    for field in path[2].split("."):
-        schema = schema.get("properties", {}).get(field)
-        if not isinstance(schema, dict):
-            raise PlanValidationError(f"{label}: unknown result field in {ref['$ref']}.")
-    return schema
-
-
-def _check_value(value, schema: dict, dependencies, steps, tools, label, guarded_ref):
-    expected = _schema_types(schema)
-    if "number" in expected:
-        expected.add("integer")
+def _check_references(value, schema: dict, outputs: dict, guard: str | None) -> None:
     if isinstance(value, dict) and "$ref" in value:
-        source = _ref_schema(value, dependencies, steps, tools, label)
-        possible_types = _schema_types(source)
-        if value == guarded_ref:
-            possible_types.discard("null")
-        if possible_types and expected and not possible_types <= expected:
-            raise PlanValidationError(f"{label}: $ref result type does not match the argument.")
-        return
-
-    actual = _JSON_TYPES.get(type(value))
-    if actual is None or (expected and actual not in expected):
-        raise PlanValidationError(f"{label}: argument type does not match input_schema.")
-    if isinstance(value, float) and not isfinite(value):
-        raise PlanValidationError(f"{label}: number must be finite.")
-    if isinstance(value, str):
-        if _LEGACY_REFERENCE.search(value):
-            raise PlanValidationError(f"{label}: use a standalone $ref instead of interpolation.")
-        if len(value.strip()) < schema.get("minLength", 0):
-            raise PlanValidationError(f"{label}: string is too short.")
-    if isinstance(value, dict):
-        _check_args(value, schema, dependencies, steps, tools, label, guarded_ref)
-    if isinstance(value, list):
-        item_schema = schema.get("items", {})
-        for index, item in enumerate(value):
-            _check_value(item, item_schema, dependencies, steps, tools, f"{label}[{index}]", guarded_ref)
-
-
-def _check_args(args, schema, dependencies, steps, tools, label, guarded_ref):
-    if not isinstance(args, dict):
-        raise PlanValidationError(f"{label}: args must be an object.")
-    properties = schema.get("properties", {})
-    missing = set(schema.get("required", ())) - args.keys()
-    if missing:
-        raise PlanValidationError(f"{label}: missing required arguments {sorted(missing)}.")
-    extra_schema = schema.get("additionalProperties", True)
-    for name, value in args.items():
-        if name not in properties and extra_schema is False:
-            raise PlanValidationError(f"{label}: unexpected argument {name}.")
-        argument_schema = properties.get(name, extra_schema if isinstance(extra_schema, dict) else {})
-        _check_value(value, argument_schema, dependencies, steps, tools,
-                     f"{label}.{name}", guarded_ref)
-
-
-def _check_retry_policy(step_id: str, policy: dict) -> None:
-    if not isinstance(policy, dict) or policy.keys() != {"max_retry", "timeout_s"}:
-        raise PlanValidationError(f"{step_id}: retry_policy must contain only max_retry and timeout_s.")
-    retries = policy["max_retry"]
-    if type(retries) is not int or retries < 0:
-        raise PlanValidationError(f"{step_id}: max_retry must be a nonnegative integer.")
-    timeout = policy["timeout_s"]
-    if type(timeout) not in (int, float) or timeout <= 0 or (
-        isinstance(timeout, float) and not isfinite(timeout)
-    ):
-        raise PlanValidationError(f"{step_id}: timeout_s must be a finite positive number.")
+        ref = value["$ref"]
+        possible = _types(_result_field(ref, outputs))
+        expected = _types(schema)
+        if "number" in expected:
+            expected.add("integer")
+        if ref == guard:
+            possible.discard("null")
+        if expected and not possible <= expected:
+            raise PlanValidationError(f"{ref}: result type does not match the argument.")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_references(item, schema.get("properties", {}).get(key, {}), outputs, guard)
+    elif isinstance(value, list):
+        for item in value:
+            _check_references(item, schema.get("items", {}), outputs, guard)
+    elif isinstance(value, str):
+        # A quoted copy of a guard's path would be passed to D as a literal ID.
+        text = value.strip()
+        if _LEGACY_REFERENCE.search(value) or (guard and text == guard):
+            raise PlanValidationError("Use a standalone $ref instead of interpolation.")
+        if guard and text.startswith("{") and '"$ref"' in text:
+            try:
+                quoted = json.loads(text)
+            except ValueError:
+                return
+            if quoted == {"$ref": guard}:
+                raise PlanValidationError("A $ref object cannot be encoded as a string.")
 
 
 def validate_plan_semantics(*, plan: Plan, tool_meta: dict) -> None:
-    """Check tool, argument, dependency, condition and reference semantics."""
-    tools = _tool_index(tool_meta)
-    steps = _index_steps(plan)
-    dependencies = _dependencies(steps)
-    for step_id, step in steps.items():
-        tool_id = step.get("tool_id")
-        if not isinstance(tool_id, str) or tool_id not in tools:
-            raise PlanValidationError(f"{step_id}: unknown tool {tool_id!r}.")
-
-    for step_id, step in steps.items():
-        _check_retry_policy(step_id, step.get("retry_policy"))
-        if "condition" not in step:
-            raise PlanValidationError(f"{step_id}: condition is required; use null if absent.")
+    """Share A's graph/schema checks, then verify source fields and nullable bindings."""
+    validate_plan(plan=plan, tool_meta=tool_meta)
+    data = plan.to_dict()
+    steps = _index_steps(data)
+    tools = {tool["tool_id"]: tool for tool in tool_meta["tools"]}
+    outputs = {key: tools[step["tool_id"]]["result_schema"] for key, step in steps.items()}
+    for step in steps.values():
         condition = step["condition"]
-        guarded_ref = None
-        if condition is not None:
-            if not isinstance(condition, dict) or condition.keys() != {"op", "value"} or (
-                condition["op"] != "not_null"
-            ):
-                raise PlanValidationError(f"{step_id}: only the not_null condition is supported.")
-            guarded_ref = condition["value"]
-            _ref_schema(guarded_ref, dependencies[step_id], steps, tools, f"{step_id}.condition")
-        _check_args(step.get("args"), tools[step["tool_id"]]["input_schema"],
-                    dependencies[step_id], steps, tools, f"{step_id}.args", guarded_ref)
+        guard = condition["value"]["$ref"] if condition else None
+        if guard is not None:
+            _result_field(guard, outputs)
+        schema = tools[step["tool_id"]]["input_schema"]
+        _check_references(step["args"], schema, outputs, guard)
 
 
-def create_plan(*, objective: str, tool_meta: dict) -> Plan:
-    """Request a v1.0 plan and initialize runtime-owned fields for A."""
-    if not isinstance(objective, str) or not objective.strip():
-        raise PlanningError("Objective must be nonempty text.")
-    if not _tool_index(tool_meta):
-        raise PlanningError("No tools are available for planning.")
-
-    plan = _request_plan(PLAN_RULES, {"objective": objective, "tool_meta": tool_meta})
-    plan.update(plan_version="v1", objective=objective, status="pending", replan_reason="")
-    for step in _index_steps(plan).values():
-        step["status"] = "pending"
-    validate_plan_semantics(plan=plan, tool_meta=tool_meta)
+def _validated_plan(data: dict, tool_meta: dict) -> Plan:
+    try:
+        plan = Plan.from_dict(data)
+        validate_plan_semantics(plan=plan, tool_meta=tool_meta)
+    except (ValueError, RecursionError) as exc:
+        raise PlanValidationError("Invalid plan structure.") from exc
     return plan
 
 
-def _reference_sources(value):
-    # Argument validation already checked each reference path.
+def create_plan(*, objective: str, tool_meta: dict) -> Plan:
+    """Build the shared v1 object. A logs PlanningError and ModelOutputError."""
+    if not isinstance(objective, str) or not objective.strip():
+        raise PlanningError("Objective must be nonempty text.")
+    try:
+        data = _request_plan(_system_prompt(tool_meta), prompts.build_user_prompt(objective))
+        data.update(plan_version="v1", objective=objective, status="pending", replan_reason="")
+        for step in _index_steps(data).values():
+            step["status"] = "pending"
+        return _validated_plan(data, tool_meta)
+    except (PlanValidationError, RecursionError) as exc:
+        raise PlanningError("Invalid initial plan.") from exc
+
+
+def _sources(value):
     if isinstance(value, dict):
         if "$ref" in value:
-            yield _FIELD_PATH.fullmatch(value["$ref"])[1]
+            yield value["$ref"].split(".", 1)[0]
         else:
             for item in value.values():
-                yield from _reference_sources(item)
+                yield from _sources(item)
     elif isinstance(value, list):
         for item in value:
-            yield from _reference_sources(item)
+            yield from _sources(item)
 
 
-def _is_completed(step: PlanStep, step_results: dict[str, ToolResult]) -> bool:
-    return step["status"] == "done" or step_results.get(step["step_id"], {}).get("ok") is True
+def _same(left, right) -> bool:
+    # Python treats True and 1 as equal. They are different tool arguments.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
-def _check_bad_args_repair(
-    failed_step: str, original_steps: dict, updated_steps: list, step_results: dict[str, ToolResult]
-) -> None:
-    updated_by_id = {step["step_id"]: step for step in updated_steps}
-    # Comparing JSON preserves the distinction between booleans and numbers.
-    if json.dumps(updated_by_id, sort_keys=True) == json.dumps(original_steps, sort_keys=True):
-        raise PlanValidationError("A bad_args replan must change the uncompleted work.")
+def _same_call(old, new, original, updated, results, completed):
+    if old["tool_id"] != new["tool_id"]:
+        return False
+    try:
+        before = resolve_args(args=old["args"], step_results=results)
+        after = resolve_args(args=new["args"], step_results=results)
+    except BindingError:
+        # Compare unresolved references only when their upstream work is unchanged.
+        if not _same(old["args"], new["args"]):
+            return False
+        pending = list(_sources(new["args"]))
+        seen = set()
+        while pending:
+            key = pending.pop()
+            if key in completed or key in seen:
+                continue
+            seen.add(key)
+            if key not in original or original[key]["tool_id"] != updated[key]["tool_id"]:
+                return False
+            if not _same(original[key]["args"], updated[key]["args"]):
+                return False
+            pending.extend(_sources(updated[key]["args"]))
+        return True
+    return _same(before, after)
 
-    original = original_steps[failed_step]
-    updated = updated_by_id[failed_step]
-    if updated["tool_id"] != original["tool_id"]:
-        return
-    if json.dumps(updated["args"], sort_keys=True) != json.dumps(original["args"], sort_keys=True):
-        return
-    # Unchanged references can yield different parameters only if a source still has work to do.
-    if all(_is_completed(updated_by_id[source], step_results)
-           for source in _reference_sources(updated["args"])):
-        raise PlanValidationError(f"{failed_step}: bad_args repair must change the failed arguments.")
+
+def _check_replays(original, updated, results, completed, failure):
+    """Reject known replays even if the model gives the call a fresh step ID."""
+    failed_id = failure["step_id"]
+    for key, step in updated.items():
+        if key in completed:
+            continue
+        # Keep unrelated, already scheduled operations intact.
+        if key != failed_id and key in original and _same(step, original[key]):
+            continue
+        if failure["error_type"] == "bad_args" and _same_call(
+            original[failed_id], step, original, updated, results, completed
+        ):
+            raise PlanValidationError(f"{key}: bad_args repair must change the failed arguments.")
+        for source in completed:
+            if _same_call(original[source], step, original, updated, results, completed):
+                raise PlanValidationError(f"{key}: would repeat completed step {source}.")
+
+
+def _result_snapshot(key, result, steps):
+    if not isinstance(result, ToolResult) or key not in steps or (
+        result.step_id != key or result.tool_id != steps[key]["tool_id"]
+    ):
+        raise PlanningError("Result does not match the plan step and tool.")
+    return result.to_dict()
 
 
 def replan(
     *, plan: Plan, step_results: dict[str, ToolResult], failed_result: ToolResult, tool_meta: dict
 ) -> Plan:
-    """Return a full candidate, retaining completed steps and existing IDs."""
-    original_steps = _index_steps(plan)
-    if not isinstance(failed_result, dict):
-        raise PlanningError("Replanning requires a failed tool result.")
-    failed_step = failed_result.get("step_id")
-    error_type = failed_result.get("error_type")
-    if failed_result.get("ok") is not False or not isinstance(failed_step, str) or (
-        failed_step not in original_steps or not isinstance(error_type, str)
-        or error_type not in RECOVERY_BY_ERROR
-    ):
-        raise PlanningError("Replanning requires a recognized failed result from this plan.")
-    if not _tool_index(tool_meta):
-        raise PlanningError("No tools are available for replanning.")
-
-    candidate = _request_plan(f"{PLAN_RULES}\n\n{REPLAN_RULES}", {
-        "objective": plan["objective"],
-        "plan": plan,
-        "step_results": step_results,
-        "failed_result": failed_result,
-        "tool_meta": tool_meta,
-        "recovery_rule": RECOVERY_BY_ERROR[error_type],
-    })
+    """Return a complete candidate. A owns admission, version and status changes."""
+    if (not isinstance(plan, Plan) or not isinstance(failed_result, ToolResult)
+            or not isinstance(step_results, dict)):
+        raise PlanningError("Expected a Plan and shared ToolResult objects.")
+    try:
+        current = plan.to_dict()
+        original = _index_steps(current)
+        failed_id = failed_result.step_id
+        failure = _result_snapshot(failed_id, failed_result, original)
+        history = {key: _result_snapshot(key, result, original) for key, result in step_results.items()}
+    except (ValueError, RecursionError) as exc:
+        raise PlanningError("Invalid replanning context.") from exc
+    completed = {key for key, step in original.items()
+                 if step["status"] == "done" or history.get(key, {}).get("ok")}
+    if failure["ok"] or failed_id in completed or history.get(failed_id, failure) != failure:
+        raise PlanningError("Expected the latest failure of an unfinished step.")
+    system_prompt = _system_prompt(tool_meta) + "\n\n" + REPLAN_RULES
+    user_prompt = json.dumps({
+        "objective": current["objective"], "plan": current, "step_results": history,
+        "failed_result": failure, "recovery_rule": RECOVERY_BY_ERROR[failure["error_type"]],
+    }, ensure_ascii=False, allow_nan=False)
+    candidate = _request_plan(system_prompt, user_prompt)
     proposed = _index_steps(candidate)
-    if original_steps.keys() - proposed.keys():
+    if original.keys() - proposed.keys():
         raise PlanValidationError("A replan must retain all existing step IDs.")
     reason = candidate.get("replan_reason")
     if not isinstance(reason, str) or not reason.strip():
         raise PlanValidationError("A replan must state its replan_reason.")
 
-    updated_steps = []
-    for step_id, step in proposed.items():
-        if step_id in original_steps:
-            original = original_steps[step_id]
-            if _is_completed(original, step_results):
-                step = deepcopy(original)
-            else:
-                step["status"] = original["status"]
+    for key, step in proposed.items():
+        if key in completed:
+            proposed[key] = original[key]
         else:
-            step["status"] = "pending"
-        updated_steps.append(step)
-    candidate.update(plan_version=plan["plan_version"], objective=plan["objective"],
-                     status=plan["status"], steps=updated_steps)
-    validate_plan_semantics(plan=candidate, tool_meta=tool_meta)
-    if error_type == "bad_args":
-        _check_bad_args_repair(failed_step, original_steps, updated_steps, step_results)
-    return candidate
+            step["status"] = original[key]["status"] if key in original else "pending"
+    candidate.update(plan_version=current["plan_version"], objective=current["objective"],
+                     status=current["status"], steps=list(proposed.values()))
+    result = _validated_plan(candidate, tool_meta)
+    _check_replays(original, proposed, step_results, completed, failure)
+    return result
